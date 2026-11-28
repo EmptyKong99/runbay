@@ -26,6 +26,7 @@ http-body-util = "0.1"
 hyper = { version = "1.10", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 libc = "0.2"
+notify = "8.2"
 parking_lot = "0.12"
 regex = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
@@ -34,6 +35,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.27"
-thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 walkdir = "2.5"

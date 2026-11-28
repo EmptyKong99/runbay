@@ -1490,3 +1490,108 @@ async fn test_daemon_real_codex_binary_via_secretless_gateway_when_installed() {
         "upstream must see host-injected secret key"
     );
 }
+
+#[tokio::test]
+async fn queued_run_keeps_its_external_workspace_revision() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("source");
+    fs::create_dir(&ws)?;
+    fs::write(ws.join("version"), "0")?;
+    let daemon = SpawnedDaemon::spawn(
+        &tmp.path().join("state"),
+        "rb_ctl_storage_queue",
+        &["--enable-fixture-adapter", "--max-concurrent-runs", "1"],
+        &[],
+    );
+    let client = reqwest::Client::new();
+    let agents = format!("{}/agents", daemon.base_url);
+    let agent = format!("{agents}/storage-test");
+    client
+        .post(&agents)
+        .bearer_auth(&daemon.token)
+        .json(
+            &serde_json::json!({"agent_id":"storage-test","runtime":"fixture","workspace_dir":ws}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let submit = |prompt: serde_json::Value, rev: u64| {
+        client.post(format!("{agent}/run"))
+        .bearer_auth(&daemon.token).json(&serde_json::json!({"prompt":prompt.to_string(),"required_rev":rev,"timeout_secs":90}))
+    };
+    let blocker: serde_json::Value = submit(
+        serde_json::json!({"action":"echo","lines":["holding"],"delay_ms":60000}),
+        0,
+    )
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    let blocker_id = blocker["run_id"].as_str().unwrap();
+    wait_for_run_state(&client, &daemon, blocker_id, &["running"]).await;
+    let mut queued = String::new();
+    let mut revision = 0;
+    for edit in 1..=12 {
+        fs::write(ws.join("version"), edit.to_string())?;
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let v: serde_json::Value = client
+                .get(&agent)
+                .bearer_auth(&daemon.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let published = v["workspace_rev"].as_u64().unwrap();
+            if published > revision {
+                revision = published;
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "external edit {edit} was not published"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        if edit == 1 {
+            let run: serde_json::Value = submit(
+                serde_json::json!({"action":"write_file","rel_path":"result","content":"ok"}),
+                revision,
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+            queued = run["run_id"].as_str().unwrap().to_owned();
+        }
+    }
+    client
+        .post(format!("{}/runs/{blocker_id}/cancel", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let done = wait_for_run_state(&client, &daemon, &queued, &["succeeded", "failed"]).await;
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let branch = Path::new(done["branch_workspace"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(branch.join("version"))?, "1");
+    assert_eq!(fs::read_to_string(branch.join("result"))?, "ok");
+    let store = branch.parent().unwrap().parent().unwrap();
+    assert!(
+        !store.join("snapshots/rev_1").exists(),
+        "successful output kept its lower revision pinned"
+    );
+    assert_eq!(fs::read_to_string(ws.join("version"))?, "12");
+    assert!(!ws.join("result").exists());
+    client
+        .delete(&agent)
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(!branch.exists());
+    Ok(())
+}

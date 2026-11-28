@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use parking_lot::Mutex;
 use runbay_gateway::SecretlessLoopbackGateway;
-use runbay_mvcc::MVCCWorkspaceStore;
+use runbay_mvcc::{MVCCWorkspaceStore, SnapshotLease};
 use runbay_sandbox::{
     clean_interrupted_cgroup, validate_cgroup_parent, LocalOsSandbox, SandboxCgroup, SandboxLimits,
 };
@@ -213,15 +213,13 @@ impl DaemonSupervisor {
     }
 
     fn ensure_mvcc_store(&self, agent: &AgentRecord) -> Result<Arc<MVCCWorkspaceStore>> {
-        if let Some(existing) = self.mvcc_stores.lock().get(&agent.agent_id).cloned() {
-            return Ok(existing);
+        let mut stores = self.mvcc_stores.lock();
+        if let Some(store) = stores.get(&agent.agent_id) {
+            return Ok(Arc::clone(store));
         }
-        let store = MVCCWorkspaceStore::new(&agent.mvcc_dir, &agent.workspace_dir)?;
-        let mut map = self.mvcc_stores.lock();
-        let entry = map
-            .entry(agent.agent_id.clone())
-            .or_insert_with(|| Arc::clone(&store));
-        Ok(Arc::clone(entry))
+        let store = MVCCWorkspaceStore::new_watched(&agent.mvcc_dir, &agent.workspace_dir)?;
+        stores.insert(agent.agent_id.clone(), Arc::clone(&store));
+        Ok(store)
     }
 
     fn agent_broadcaster(&self, agent_id: &str) -> broadcast::Sender<RunEvent> {
@@ -369,14 +367,19 @@ impl DaemonSupervisor {
             let _ = self.cancel_run(&rid, "agent_deleted").await;
         }
 
-        self.mvcc_stores.lock().remove(agent_id);
-        self.agent_broadcasters.lock().remove(agent_id);
-        let deleted = self.store.delete_agent(agent_id)?;
+        let mut stores = self.mvcc_stores.lock();
         let agent_root = self.config.state_dir.join("agents").join(agent_id);
-        if agent_root.exists() {
-            let _ = fs::remove_dir_all(&agent_root);
+        if let Some(store) = stores.get(agent_id) {
+            store.prepare_removal()?;
+        } else {
+            MVCCWorkspaceStore::remove_unopened(&agent_root.join("mvcc"))?;
         }
-        Ok(deleted)
+        if agent_root.exists() {
+            fs::remove_dir_all(&agent_root)?;
+        }
+        stores.remove(agent_id);
+        self.agent_broadcasters.lock().remove(agent_id);
+        self.store.delete_agent(agent_id)
     }
 
     pub fn submit_run(
@@ -439,11 +442,10 @@ impl DaemonSupervisor {
         };
 
         let mvcc = self.ensure_mvcc_store(&agent)?;
-        let workspace_rev = req.required_rev.unwrap_or_else(|| mvcc.current_rev());
-        if mvcc.get_snapshot(workspace_rev).is_none() {
-            drop(queue_guard);
-            bail!("INVALID_REQUEST: unknown required_rev {workspace_rev} for agent '{agent_id}'");
-        }
+        let lease = mvcc
+            .pin_snapshot(req.required_rev)
+            .map_err(|e| anyhow::anyhow!("INVALID_REQUEST: {e} for agent '{agent_id}'"))?;
+        let workspace_rev = lease.rev;
 
         let run_id = format!("run_{}", &generate_csprng_token("")[..20]);
         let record = RunRecord {
@@ -503,6 +505,7 @@ impl DaemonSupervisor {
             sup.execute_run_task(
                 agent,
                 mvcc,
+                lease,
                 run_clone,
                 req,
                 timeout_secs,
@@ -618,6 +621,7 @@ impl DaemonSupervisor {
         self: Arc<Self>,
         agent: AgentRecord,
         mvcc: Arc<MVCCWorkspaceStore>,
+        lease: SnapshotLease,
         mut run: RunRecord,
         req: SubmitRunRequest,
         timeout_secs: u64,
@@ -703,23 +707,7 @@ impl DaemonSupervisor {
         }
         let _running_guard = RunningGuard(running_counter);
 
-        // 2. Pin MVCC snapshot lease and fork isolated CoW workspace branch for this run.
-        let lease = match mvcc.pin_snapshot(Some(run.workspace_rev)) {
-            Ok(l) => l,
-            Err(e) => {
-                drop(permit);
-                self.finalize_run(
-                    &mut run,
-                    &active,
-                    &sink,
-                    RunState::Failed,
-                    None,
-                    Some("mvcc_lease_error"),
-                    Some(&e.to_string()),
-                );
-                return;
-            }
-        };
+        // Admission already pinned this run's revision while it waited for a permit.
         let branch = match mvcc.fork_branch_group(&run.run_id, 1, Some(lease.rev)) {
             Ok((mut handles, _elapsed)) if !handles.is_empty() => handles.remove(0),
             Ok(_) => {
@@ -1015,6 +1003,14 @@ impl DaemonSupervisor {
                         status.code(),
                         Some("runtime_reported_error"),
                         reported_failure,
+                    )
+                } else if let Err(error) = mvcc.finish_run_workspace(&branch.branch_id) {
+                    mvcc.abort_branch(&branch.branch_id, "workspace_archive_failed");
+                    (
+                        RunState::Failed,
+                        status.code(),
+                        Some("workspace_archive_failed"),
+                        Some(format!("{error:#}")),
                     )
                 } else {
                     (RunState::Succeeded, status.code(), None, None)
