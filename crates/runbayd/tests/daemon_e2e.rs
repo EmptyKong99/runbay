@@ -449,6 +449,10 @@ async fn wait_for_run_state(
         if expected.contains(&st) {
             return v;
         }
+        assert!(
+            !matches!(st, "succeeded" | "failed" | "cancelled"),
+            "run {run_id} ended before reaching {expected:?}: {v}"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     panic!("run {run_id} never reached any of {expected:?}");
@@ -1593,5 +1597,153 @@ async fn queued_run_keeps_its_external_workspace_revision() -> anyhow::Result<()
         .await?
         .error_for_status()?;
     assert!(!branch.exists());
+    Ok(())
+}
+
+async fn register_fixture(
+    daemon: &SpawnedDaemon,
+    client: &reqwest::Client,
+    id: &str,
+    source: &Path,
+) -> anyhow::Result<()> {
+    client
+        .post(format!("{}/agents", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&serde_json::json!({"agent_id":id,"runtime":"fixture","workspace_dir":source}))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+async fn submit_echo(
+    daemon: &SpawnedDaemon,
+    client: &reqwest::Client,
+    id: &str,
+    delay_ms: u64,
+) -> anyhow::Result<String> {
+    let prompt = serde_json::json!({"action":"echo","lines":["ready"],"delay_ms":delay_ms});
+    let run: serde_json::Value = client
+        .post(format!("{}/agents/{id}/run", daemon.base_url))
+        .bearer_auth(&daemon.token)
+        .json(&serde_json::json!({"prompt":prompt.to_string(),"timeout_secs":60}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(run["run_id"].as_str().expect("registered run").to_owned())
+}
+
+#[tokio::test]
+async fn delete_agent_drains_running_and_queued_tasks() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let state = tmp.path().join("state");
+    let source = tmp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("seed"), "original")?;
+    let daemon = SpawnedDaemon::spawn(
+        &state,
+        "rb_ctl_delete_tasks",
+        &["--enable-fixture-adapter", "--max-concurrent-runs", "1"],
+        &[],
+    );
+    let client = reqwest::Client::new();
+    let id = "draining";
+    let agent = format!("{}/agents/{id}", daemon.base_url);
+    register_fixture(&daemon, &client, id, &source).await?;
+    let running = submit_echo(&daemon, &client, id, 30_000).await?;
+    wait_for_run_state(&client, &daemon, &running, &["running"]).await;
+    let queued = submit_echo(&daemon, &client, id, 30_000).await?;
+    wait_for_run_state(&client, &daemon, &queued, &["queued"]).await;
+    let before: serde_json::Value = client
+        .get(&agent)
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(before["active_leases"], 2);
+
+    // No separate cancel request. DELETE must drain both leases itself.
+    let response = client
+        .delete(&agent)
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "{}", response.text().await?);
+    for run in [&running, &queued] {
+        let record: serde_json::Value = client
+            .get(format!("{}/runs/{run}", daemon.base_url))
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(record["state"], "cancelled", "{record}");
+        assert_eq!(record["error_message"], "agent_deleted", "{record}");
+    }
+    assert_eq!(
+        client
+            .get(&agent)
+            .bearer_auth(&daemon.token)
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert!(!state.join("agents").join(id).exists());
+    assert_eq!(fs::read_to_string(source.join("seed"))?, "original");
+
+    register_fixture(&daemon, &client, id, &source).await?;
+    let fresh = submit_echo(&daemon, &client, id, 0).await?;
+    wait_for_run_state(&client, &daemon, &fresh, &["succeeded"]).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_agent_teardown_can_reopen_and_retry() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Root can remove files in a read-only directory, so this fault needs an ordinary user.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let tmp = TempDir::new()?;
+    let source = tmp.path().join("source");
+    fs::create_dir(&source)?;
+    let state = tmp.path().join("state");
+    let daemon = SpawnedDaemon::spawn(
+        &state,
+        "rb_ctl_delete_retry",
+        &["--enable-fixture-adapter"],
+        &[],
+    );
+    let client = reqwest::Client::new();
+    let id = "retry-delete";
+    register_fixture(&daemon, &client, id, &source).await?;
+    let home = state.join("agents").join(id).join("home");
+    fs::write(home.join("fixture"), "hold directory")?;
+    let original = fs::metadata(&home)?.permissions();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o555))?;
+    let agent = format!("{}/agents/{id}", daemon.base_url);
+    let failed = client
+        .delete(&agent)
+        .bearer_auth(&daemon.token)
+        .send()
+        .await;
+    fs::set_permissions(&home, original)?;
+    assert_eq!(failed?.status(), 500);
+
+    let run = submit_echo(&daemon, &client, id, 0).await?;
+    wait_for_run_state(&client, &daemon, &run, &["succeeded"]).await;
+    let retried = client
+        .delete(&agent)
+        .bearer_auth(&daemon.token)
+        .send()
+        .await?;
+    assert_eq!(retried.status(), 200, "{}", retried.text().await?);
+    assert!(!state.join("agents").join(id).exists());
     Ok(())
 }

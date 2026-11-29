@@ -3,7 +3,7 @@ use crate::auth::{
     generate_csprng_token, validate_identifier, validate_workspace_dir, MAX_PROMPT_BYTES,
     MAX_TIMEOUT_SECS,
 };
-use crate::dispatcher::{DispatchEntry, DispatchQueue, DispatchTicket, SlotGuard};
+use crate::dispatcher::{DispatchEntry, DispatchQueue, SlotGuard};
 use crate::models::{
     AgentRecord, AgentStatusView, CapabilityTier, DaemonStatusResponse, RegisterAgentRequest,
     RunEvent, RunRecord, RunState, SubmitRunRequest,
@@ -26,13 +26,14 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, oneshot, Notify, Semaphore};
+use tokio::sync::{broadcast, oneshot, watch, Notify, OwnedRwLockReadGuard, RwLock, Semaphore};
 
 const MAX_EVENT_LINE_BYTES: usize = 8192;
 const BROADCAST_CAPACITY: usize = 256;
+const RUN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// P3b scheduler mode (design §7): `Shadow` logs decisions only (P3a
 /// behavior); `Active` enforces three-state admission + dispatcher ordering.
@@ -89,7 +90,37 @@ struct ActiveRunEntry {
     cancel_token: CancelToken,
     cancel_notify: Arc<Notify>,
     broadcaster: broadcast::Sender<RunEvent>,
-    done_notify: Arc<Notify>,
+    // The only sender belongs to the run task. Closing it wakes even late subscribers.
+    finished: watch::Receiver<()>,
+}
+
+/// Keep the run discoverable until its execution future and all its leases have dropped.
+struct RunTaskRegistration {
+    supervisor: Arc<DaemonSupervisor>,
+    run_id: String,
+    _finished: watch::Sender<()>,
+}
+
+impl Drop for RunTaskRegistration {
+    fn drop(&mut self) {
+        self.supervisor.active_runs.lock().remove(&self.run_id);
+    }
+}
+
+async fn cancel_and_drain(
+    runs: Vec<Arc<ActiveRunEntry>>,
+    reason: &str,
+) -> Result<(), tokio::time::error::Elapsed> {
+    for run in &runs {
+        run.cancel_token.cancel(reason);
+        run.cancel_notify.notify_one();
+    }
+    tokio::time::timeout(RUN_DRAIN_TIMEOUT, async {
+        for run in runs {
+            let _ = run.finished.clone().changed().await;
+        }
+    })
+    .await
 }
 
 /// RAII guard revoking ephemeral gateway tokens on normal return, error, cancel, or panic.
@@ -154,6 +185,7 @@ pub struct DaemonSupervisor {
     pub gateway: Option<Arc<SecretlessLoopbackGateway>>,
     pub gateway_unix_socket: Option<PathBuf>,
     mvcc_stores: Mutex<HashMap<String, Arc<MVCCWorkspaceStore>>>,
+    agent_gates: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     active_runs: Mutex<HashMap<String, Arc<ActiveRunEntry>>>,
     agent_broadcasters: Mutex<HashMap<String, broadcast::Sender<RunEvent>>>,
     run_semaphore: Arc<Semaphore>,
@@ -269,6 +301,7 @@ impl DaemonSupervisor {
             gateway,
             gateway_unix_socket,
             mvcc_stores: Mutex::new(HashMap::new()),
+            agent_gates: Mutex::default(),
             active_runs: Mutex::new(HashMap::new()),
             agent_broadcasters: Mutex::new(HashMap::new()),
             run_semaphore: Arc::new(Semaphore::new(max_conc)),
@@ -367,6 +400,25 @@ impl DaemonSupervisor {
         })
     }
 
+    // Registration and admission share this per-agent gate. Deletion takes it
+    // exclusively before enumerating runs and retains it until teardown completes.
+    fn agent_gate(&self, agent_id: &str) -> Arc<RwLock<()>> {
+        let mut gates = self.agent_gates.lock();
+        if let Some(gate) = gates.get(agent_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(RwLock::new(()));
+        gates.insert(agent_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
+    fn admit_agent_operation(&self, agent_id: &str) -> Result<OwnedRwLockReadGuard<()>> {
+        self.agent_gate(agent_id)
+            .try_read_owned()
+            .map_err(|_| anyhow!("AGENT_BUSY: agent '{agent_id}' is being deleted"))
+    }
+
     fn ensure_mvcc_store(&self, agent: &AgentRecord) -> Result<Arc<MVCCWorkspaceStore>> {
         let mut stores = self.mvcc_stores.lock();
         if let Some(store) = stores.get(&agent.agent_id) {
@@ -386,6 +438,7 @@ impl DaemonSupervisor {
 
     pub fn register_agent(&self, req: RegisterAgentRequest) -> Result<AgentStatusView> {
         validate_identifier(&req.agent_id, "agent_id")?;
+        let _admission = self.admit_agent_operation(&req.agent_id)?;
         if self.store.get_agent(&req.agent_id)?.is_some() {
             bail!(
                 "AGENT_EXISTS: agent '{}' is already registered",
@@ -504,37 +557,51 @@ impl DaemonSupervisor {
         }
     }
 
-    pub async fn delete_agent(&self, agent_id: &str) -> Result<bool> {
+    pub async fn delete_agent(self: &Arc<Self>, agent_id: &str) -> Result<bool> {
         validate_identifier(agent_id, "agent_id")?;
+        let deleting =
+            tokio::time::timeout(RUN_DRAIN_TIMEOUT, self.agent_gate(agent_id).write_owned())
+                .await
+                .map_err(|_| {
+                    anyhow!("AGENT_BUSY: timed out waiting for agent '{agent_id}' operations")
+                })?;
         if self.store.get_agent(agent_id)?.is_none() {
             return Ok(false);
         }
 
-        // Cancel and await termination of any active runs belonging to this agent.
-        let matching_runs: Vec<String> = self
+        let runs = self
             .active_runs
             .lock()
-            .iter()
-            .filter(|(_, entry)| entry.agent_id == agent_id)
-            .map(|(rid, _)| rid.clone())
+            .values()
+            .filter(|run| run.agent_id == agent_id)
+            .cloned()
             .collect();
-        for rid in matching_runs {
-            let _ = self.cancel_run(&rid, "agent_deleted").await;
-        }
+        cancel_and_drain(runs, "agent_deleted").await.map_err(|_| {
+            anyhow!("AGENT_BUSY: timed out waiting for agent '{agent_id}' runs to release their workspaces")
+        })?;
 
-        let mut stores = self.mvcc_stores.lock();
-        let agent_root = self.config.state_dir.join("agents").join(agent_id);
-        if let Some(store) = stores.get(agent_id) {
-            store.prepare_removal()?;
-        } else {
-            MVCCWorkspaceStore::remove_unopened(&agent_root.join("mvcc"))?;
-        }
-        if agent_root.exists() {
-            fs::remove_dir_all(&agent_root)?;
-        }
-        stores.remove(agent_id);
-        self.agent_broadcasters.lock().remove(agent_id);
-        self.store.delete_agent(agent_id)
+        let sup = Arc::clone(self);
+        let id = agent_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // The worker retains the gate even if the HTTP client disconnects.
+            let _deleting = deleting;
+            let agent_root = sup.config.state_dir.join("agents").join(&id);
+            let store = sup.mvcc_stores.lock().remove(&id);
+            if let Some(store) = store {
+                store.prepare_removal()?;
+            } else {
+                MVCCWorkspaceStore::remove_unopened(&agent_root.join("mvcc"))?;
+            }
+            match fs::remove_dir_all(&agent_root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+            sup.agent_broadcasters.lock().remove(&id);
+            sup.store.delete_agent(&id)
+        })
+        .await
+        .context("AGENT_DELETE_FAILED: cleanup worker failed")?
+        .map_err(|err| anyhow!("AGENT_DELETE_FAILED: {err:#}"))
     }
 
     pub fn submit_run(
@@ -563,6 +630,7 @@ impl DaemonSupervisor {
             );
         }
 
+        let _admission = self.admit_agent_operation(agent_id)?;
         let Some(agent) = self.store.get_agent(agent_id)? else {
             bail!("NOT_FOUND: agent '{agent_id}' not found");
         };
@@ -688,12 +756,13 @@ impl DaemonSupervisor {
         self.store.insert_run(&record)?;
 
         let (tx, _) = broadcast::channel::<RunEvent>(BROADCAST_CAPACITY);
+        let (finished_tx, finished) = watch::channel(());
         let active = Arc::new(ActiveRunEntry {
             agent_id: agent.agent_id.clone(),
             cancel_token: CancelToken::new(),
             cancel_notify: Arc::new(Notify::new()),
             broadcaster: tx,
-            done_notify: Arc::new(Notify::new()),
+            finished,
         });
         self.active_runs
             .lock()
@@ -728,7 +797,7 @@ impl DaemonSupervisor {
 
         // Enter the unified arbitration queue (P3b). Defer entries carry the
         // deadline from the admission decision (design §4.1).
-        let (ticket_tx, ticket_rx) = oneshot::channel::<DispatchTicket>();
+        let (ticket_tx, ticket_rx) = oneshot::channel::<SlotGuard>();
         {
             let mut q = self.dispatch.lock();
             q.push(DispatchEntry {
@@ -746,22 +815,27 @@ impl DaemonSupervisor {
         }
         self.dispatch_notify.notify_one();
 
-        let sup = Arc::clone(self);
+        let registration = RunTaskRegistration {
+            supervisor: Arc::clone(self),
+            run_id: run_id.clone(),
+            _finished: finished_tx,
+        };
         let run_clone = record.clone();
-        let active_clone = Arc::clone(&active);
         tokio::spawn(async move {
-            sup.execute_run_task(
-                agent,
-                mvcc,
-                lease,
-                run_clone,
-                req,
-                timeout_secs,
-                active_clone,
-                queue_guard,
-                ticket_rx,
-            )
-            .await;
+            Arc::clone(&registration.supervisor)
+                .execute_run_task(
+                    agent,
+                    mvcc,
+                    lease,
+                    run_clone,
+                    req,
+                    timeout_secs,
+                    active,
+                    queue_guard,
+                    ticket_rx,
+                )
+                .await;
+            drop(registration);
         });
 
         Ok(self.store.get_run(&run_id)?.unwrap_or(record))
@@ -782,13 +856,11 @@ impl DaemonSupervisor {
     pub fn subscribe_run(
         &self,
         run_id: &str,
-    ) -> Option<(broadcast::Receiver<RunEvent>, Arc<Notify>)> {
-        self.active_runs.lock().get(run_id).map(|entry| {
-            (
-                entry.broadcaster.subscribe(),
-                Arc::clone(&entry.done_notify),
-            )
-        })
+    ) -> Option<(broadcast::Receiver<RunEvent>, watch::Receiver<()>)> {
+        self.active_runs
+            .lock()
+            .get(run_id)
+            .map(|entry| (entry.broadcaster.subscribe(), entry.finished.clone()))
     }
 
     pub fn subscribe_agent(&self, agent_id: &str) -> broadcast::Receiver<RunEvent> {
@@ -806,31 +878,15 @@ impl DaemonSupervisor {
 
         let active_opt = self.active_runs.lock().get(run_id).cloned();
         if let Some(active) = active_opt {
-            active.cancel_token.cancel(reason);
-            active.cancel_notify.notify_one();
-            // Wait up to 3 seconds for process-group termination & terminal state persistence.
-            let _ =
-                tokio::time::timeout(Duration::from_secs(3), active.done_notify.notified()).await;
+            let _ = cancel_and_drain(vec![active], reason).await;
         }
         self.store.get_run(run_id)
     }
 
     pub async fn shutdown_all(&self) {
         self.shutdown_notify.notify_waiters();
-        let entries: Vec<(String, Arc<ActiveRunEntry>)> = self
-            .active_runs
-            .lock()
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
-            .collect();
-        for (_rid, entry) in &entries {
-            entry.cancel_token.cancel("daemon_shutdown");
-            entry.cancel_notify.notify_one();
-        }
-        for (_rid, entry) in entries {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(3), entry.done_notify.notified()).await;
-        }
+        let runs = self.active_runs.lock().values().cloned().collect();
+        let _ = cancel_and_drain(runs, "daemon_shutdown").await;
     }
 
     fn emit_lifecycle_event(
@@ -876,13 +932,13 @@ impl DaemonSupervisor {
         timeout_secs: u64,
         active: Arc<ActiveRunEntry>,
         mut queue_guard: QueueCounterGuard,
-        ticket_rx: oneshot::Receiver<DispatchTicket>,
+        ticket_rx: oneshot::Receiver<SlotGuard>,
     ) {
         let sink = Arc::new(GuardedRunSink::new(active.cancel_token.clone()));
 
         // 1. Wait for the dispatcher ticket (or abort cleanly if cancelled
         //    while queued). The ticket carries the concurrency permit + slot.
-        let ticket = tokio::select! {
+        let mut slot_guard = tokio::select! {
             biased;
             _ = active.cancel_notify.notified() => {
                 queue_guard.release();
@@ -931,16 +987,6 @@ impl DaemonSupervisor {
                 }
             }
         };
-        // The guard owns both the concurrency permit and the slot. On drop it
-        // releases the permit first, returns the slot, then wakes dispatch —
-        // so a queued run starts immediately instead of after the 200 ms tick.
-        let mut slot_guard = SlotGuard::new(
-            Arc::clone(&self.dispatch),
-            ticket.slot_id,
-            ticket.permit,
-            Arc::clone(&self.dispatch_notify),
-        );
-
         if active.cancel_token.is_cancelled() {
             slot_guard.release_permit();
             self.finalize_run(
@@ -1512,14 +1558,15 @@ impl DaemonSupervisor {
                 now,
             );
 
-            if entry
-                .ticket
-                .send(DispatchTicket { permit, slot_id })
-                .is_err()
-            {
-                // Receiver gone (cancelled while queued): free the slot.
-                self.dispatch.lock().release(slot_id);
-            }
+            // The ticket owns the slot even while buffered. Cancellation can drop
+            // the receiver after send succeeds and before the run claims the ticket.
+            let ticket = SlotGuard::new(
+                Arc::clone(&self.dispatch),
+                slot_id,
+                permit,
+                Arc::clone(&self.dispatch_notify),
+            );
+            let _ = entry.ticket.send(ticket);
         }
     }
 
@@ -1574,9 +1621,6 @@ impl DaemonSupervisor {
                 "late_events_rejected": run.late_events_rejected
             }),
         );
-
-        self.active_runs.lock().remove(&run.run_id);
-        active.done_notify.notify_waiters();
     }
 }
 
@@ -1591,4 +1635,77 @@ pub fn write_control_token_file(state_dir: &Path, token: &str) -> Result<PathBuf
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delete_timeout_preserves_workspace_for_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("seed"), "pinned")?;
+        let mut config = crate::parse_serve_args(&[
+            "--state-dir".into(),
+            tmp.path().join("state").display().to_string(),
+            "--enable-fixture-adapter".into(),
+        ])?;
+        config.upstream_url = None;
+        config.cgroup_root = None;
+        let sup = DaemonSupervisor::new(config).await?;
+        let id = "drain-timeout";
+        sup.register_agent(RegisterAgentRequest {
+            agent_id: id.into(),
+            runtime: "fixture".into(),
+            workspace_dir: source.display().to_string(),
+            config: serde_json::Value::Null,
+        })?;
+
+        // Model a worker that observes cancellation but still holds its snapshot.
+        let lease = sup.mvcc_stores.lock()[id].pin_snapshot(None)?;
+        let (finished_tx, finished) = watch::channel(());
+        let active = Arc::new(ActiveRunEntry {
+            agent_id: id.into(),
+            cancel_token: CancelToken::new(),
+            cancel_notify: Arc::new(Notify::new()),
+            broadcaster: broadcast::channel(BROADCAST_CAPACITY).0,
+            finished,
+        });
+        let registration = RunTaskRegistration {
+            supervisor: Arc::clone(&sup),
+            run_id: "held-run".into(),
+            _finished: finished_tx,
+        };
+        sup.active_runs
+            .lock()
+            .insert(registration.run_id.clone(), Arc::clone(&active));
+
+        let (deleted, ()) = tokio::join!(sup.delete_agent(id), async {
+            tokio::time::timeout(RUN_DRAIN_TIMEOUT, active.cancel_notify.notified())
+                .await
+                .expect("DELETE should signal the worker");
+            assert_eq!(
+                active.cancel_token.reason().as_deref(),
+                Some("agent_deleted")
+            );
+            let req = serde_json::from_value(serde_json::json!({"prompt":"another run"})).unwrap();
+            let error = sup.submit_run(id, req).unwrap_err();
+            assert_eq!(crate::server::map_domain_error(error).status(), 409);
+        });
+        let error = deleted.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("runs to release their workspaces"));
+        assert_eq!(crate::server::map_domain_error(error).status(), 409);
+        assert_eq!(sup.get_agent_view(id)?.unwrap().active_leases, 1);
+        assert_eq!(fs::read_to_string(lease.root_dir.join("seed"))?, "pinned");
+
+        drop(lease);
+        drop(registration);
+        assert!(sup.delete_agent(id).await?);
+        assert!(sup.get_agent_view(id)?.is_none());
+        Ok(())
+    }
 }
