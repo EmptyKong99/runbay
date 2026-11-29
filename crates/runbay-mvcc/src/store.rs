@@ -106,6 +106,21 @@ struct StoreState {
     cancel_hooks: HashMap<String, CancelHook>,
 }
 
+/// Exclusive `flock(2)` guard on a workspace store directory.
+/// Explicitly calls `LOCK_UN` on drop so an unrelated thread in the middle of
+/// `fork()` -> `execve()` (which transiently duplicates the `O_CLOEXEC` open
+/// file description) cannot keep the lock held after the owner drops.
+struct DirectoryLock(fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 /// Versioned workspaces with exact snapshot pinning and isolated speculative branches.
 pub struct MVCCWorkspaceStore {
     base_dir: PathBuf,
@@ -114,7 +129,7 @@ pub struct MVCCWorkspaceStore {
     retain: usize,
     pub(crate) watcher: parking_lot::Mutex<Option<notify::RecommendedWatcher>>,
     state: RwLock<StoreState>,
-    _owner: fs::File,
+    _owner: DirectoryLock,
 }
 
 impl Drop for MVCCWorkspaceStore {
@@ -736,15 +751,16 @@ impl MVCCWorkspaceStore {
         self.collect_locked(g);
     }
 
-    fn claim_directory(base: &Path) -> Result<fs::File> {
+    fn claim_directory(base: &Path) -> Result<DirectoryLock> {
         let owner = fs::File::open(base)?;
         // SAFETY: the directory FD remains open for the entire period of ownership.
         if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error()).context("workspace store already in use");
         }
+        let lock = DirectoryLock(owner);
         #[cfg(target_os = "linux")]
         crate::branch::linux::recover(base)?;
-        Ok(owner)
+        Ok(lock)
     }
 
     /// Delete an inactive store after a daemon restart, including any interrupted mounts.
